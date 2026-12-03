@@ -13,6 +13,7 @@ import {
   rewriteLocationHeaders,
 } from "./internal/proxy.ts";
 import { EmptyObject } from "./internal/obj.ts";
+import { getCachedRequestBodyBytes } from "./internal/body.ts";
 import type { ServerRequest } from "srvx";
 import { HTTPResponse } from "../response.ts";
 
@@ -150,11 +151,15 @@ export interface ProxyOptions {
  * URL parser strips down to one) is collapsed to a single `/` rather than read
  * as an authority.
  *
- * The request body is streamed to the target without buffering. Per the Fetch
- * standard, a request body can only be consumed once, so reading it beforehand
- * (e.g. via `readBody()`, `readFormData()`, or body-reading middleware) locks
- * the stream and proxying fails. If you need to inspect the body and still
- * proxy it, read from a clone and leave the original event untouched.
+ * The request body is streamed to the target without buffering on the common
+ * path. If the body was already read through `readBody()` — including
+ * `readBody(event, { type: "formData" })` or a body-reading logging middleware
+ * — h3 stores the first-read raw bytes in a private slot on the event and
+ * rebuilds the forwarded body from that cache, so the upstream still receives
+ * the complete, byte-identical payload (multipart file parts included). A
+ * direct `event.req.text()` / `event.req.formData()` read still consumes the
+ * stream and cannot be replayed; inspect such a body from
+ * `event.req.clone()` and leave the original request untouched.
  *
  * Upstream 3xx responses are passed through to the client by default rather than
  * followed. Set `fetchOptions: { redirect: "follow" }` to follow them instead —
@@ -196,10 +201,17 @@ export async function proxyRequest(
   const method = opts.fetchOptions?.method || event.req.method;
   const methodUpper = method.toUpperCase();
   const incomingBody = event.req.body;
-  const requestBody =
-    incomingBody != null && methodUpper !== "GET" && methodUpper !== "HEAD"
-      ? incomingBody
-      : undefined;
+  const methodAllowsBody = methodUpper !== "GET" && methodUpper !== "HEAD";
+  // An earlier `readBody()` (e.g. a request-logging middleware) consumes the
+  // incoming stream. The event's private byte cache then holds the exact raw
+  // payload; rebuild the forwarded body from those bytes instead of passing
+  // the dead stream to fetch (which rejects with "Body is unusable" and the
+  // upstream never receives the request). The cache stores bytes, so multipart
+  // bodies with binary files are replayed byte-for-byte. An empty cached
+  // `Uint8Array` is still a present body — slot presence, not text truthiness,
+  // distinguishes "read and empty" from "never read".
+  const cachedBody = getCachedRequestBodyBytes(event);
+  const requestBody = !methodAllowsBody ? undefined : (cachedBody ?? incomingBody);
 
   // Headers
   // `x-forwarded-*` is applied to the forwarded request headers *before* the
@@ -216,11 +228,21 @@ export async function proxyRequest(
     opts.headers,
   );
 
-  // When the forwarded body is not the incoming request's own stream, the
-  // incoming `content-length` no longer describes it — and fetch trusts a
-  // caller-supplied `content-length` verbatim, mis-framing the upstream
-  // request. Drop it and let fetch derive the framing from the actual body.
-  if ((opts.fetchOptions && "body" in opts.fetchOptions) || (incomingBody && !requestBody)) {
+  // The incoming `content-length` only describes the original on-the-wire
+  // stream. It must be dropped whenever the forwarded payload is not that
+  // same stream:
+  //  - the caller overrides the body via `fetchOptions.body` (a different
+  //    payload with its own length);
+  //  - the body is dropped for an outgoing GET/HEAD (`incomingBody` exists but
+  //    `requestBody` is undefined);
+  //  - the body is rebuilt from the private byte cache after an earlier read.
+  // In all three cases let fetch/Request derive framing from the actual
+  // forwarded bytes. Keeping the old length against a rebuilt/empty body
+  // would make the upstream wait for bytes the proxy never sends. The normal
+  // streaming path (no prior read) keeps the header untouched.
+  const callerOverridesBody = Boolean(opts.fetchOptions && "body" in opts.fetchOptions);
+  const forwardsCachedBody = cachedBody !== undefined && methodAllowsBody && !callerOverridesBody;
+  if (callerOverridesBody || (incomingBody && !requestBody) || forwardsCachedBody) {
     if (fetchHeaders instanceof Headers) {
       fetchHeaders.delete("content-length");
     } else if (!Array.isArray(fetchHeaders)) {

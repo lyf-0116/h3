@@ -1,6 +1,6 @@
 import { type ErrorDetails, HTTPError } from "../error.ts";
 import { type OnValidateError, validateData } from "./internal/validate.ts";
-import { parseURLEncodedBody, parseFormData } from "./internal/body.ts";
+import { parseURLEncodedBody, parseFormData, readCachedRequestBodyBytes } from "./internal/body.ts";
 import { limitRequestBody } from "srvx/body-limit";
 
 import type { ServerRequest } from "srvx";
@@ -28,6 +28,12 @@ export interface ReadBodyOptions {
  * when the `Content-Type` is `application/x-www-form-urlencoded`). Other body
  * types, such as `multipart/form-data`, must be opted into explicitly via
  * `options.type` and are never auto-detected from the request headers.
+ *
+ * The first read captures the raw request bytes in a private slot on the
+ * event; every later `readBody()` call parses that cache, so a logging
+ * middleware can read the body and the handler can read it again. The same
+ * byte cache is used by `proxyRequest()` to replay the exact payload
+ * (including binary multipart parts) after such a read.
  *
  * @example
  * app.post("/", async (event) => {
@@ -60,7 +66,17 @@ export async function readBody<
   if (type === "formData") {
     let form: FormData;
     try {
-      form = await event.req.formData();
+      // Read the raw bytes through the shared cache first. The first read
+      // consumes the request stream; the cached bytes then feed the form
+      // parser and can be replayed verbatim by `proxyRequest()` (including
+      // binary multipart file parts). Parse from a fresh Response so the
+      // original request's (already consumed) `formData()` is never touched.
+      const bytes = await readCachedRequestBodyBytes(event);
+      const rawContentType = event.req.headers.get("content-type");
+      form = await new Response(
+        bytes,
+        rawContentType ? { headers: { "content-type": rawContentType } } : undefined,
+      ).formData();
     } catch (error) {
       // Keep a real `HTTPError` (e.g. the `413` from an aborted body-limit
       // stream) instead of masking it as a generic `400 Invalid form data body`.
@@ -76,7 +92,10 @@ export async function readBody<
     return parseFormData(form) as _T;
   }
 
-  const text = await event.req.text();
+  // Decode the cached raw bytes as UTF-8 — the same decoding `Request.text()`
+  // performs — so repeated `readBody()` calls parse from the cache instead of
+  // reading the already-consumed request stream.
+  const text = new TextDecoder().decode(await readCachedRequestBodyBytes(event));
 
   // Text is returned verbatim, including an empty body as `""`.
   if (type === "text") {
