@@ -34,8 +34,10 @@ describe("benchmark", () => {
     if (process.env.DEBUG) {
       console.log(`Bundle size (H3Core): ${bundle.bytes} (gzip: ${bundle.gzipSize})`);
     }
-    expect(bundle.bytes).toBeLessThanOrEqual(7900); // <7.9kb
-    expect(bundle.gzipSize).toBeLessThanOrEqual(3160); // <3.16kb
+    // Budget raised for the unified empty-body egress normalization and the
+    // set-cookie carry on error responses (task reczz28iXJiGU83X).
+    expect(bundle.bytes).toBeLessThanOrEqual(8400); // <8.4kb
+    expect(bundle.gzipSize).toBeLessThanOrEqual(3400); // <3.4kb
   });
 
   it("bundle size (defineHandler)", async () => {
@@ -50,8 +52,9 @@ describe("benchmark", () => {
     if (process.env.DEBUG) {
       console.log(`Bundle size (defineHandler): ${bundle.bytes} (gzip: ${bundle.gzipSize})`);
     }
-    expect(bundle.bytes).toBeLessThanOrEqual(7040); // <7.04kb
-    expect(bundle.gzipSize).toBeLessThanOrEqual(2870); // <2.87kb
+    // Budget raised together with the core egress change above.
+    expect(bundle.bytes).toBeLessThanOrEqual(7600); // <7.6kb
+    expect(bundle.gzipSize).toBeLessThanOrEqual(3100); // <3.1kb
   });
 });
 

@@ -1,5 +1,5 @@
 import { vi } from "vitest";
-import { onDispose, type H3Event } from "../src/index.ts";
+import { noContent, onDispose, type H3Event } from "../src/index.ts";
 import { describeMatrix } from "./_setup.ts";
 
 const encoder = new TextEncoder();
@@ -268,4 +268,67 @@ describeMatrix("event.onDispose", (ctx, { it, expect }) => {
     expect(res.headers.get("x-test")).toBe("1");
     expect(await res.text()).toBe("body");
   });
+
+  it("runs dispose exactly once per request for both 204 construction paths", async () => {
+    const counts = { self: 0, ready: 0 };
+    ctx.app.get("/nc/self", (event) => {
+      onDispose(event, () => counts.self++);
+      return new Response(null, { status: 204 });
+    });
+    ctx.app.get("/nc/ready", (event) => {
+      onDispose(event, () => counts.ready++);
+      return noContent();
+    });
+
+    const perPath = 40;
+    const responses = await Promise.all([
+      ...Array.from({ length: perPath }, () => ctx.fetch("/nc/self")),
+      ...Array.from({ length: perPath }, () => ctx.fetch("/nc/ready")),
+    ]);
+    for (const res of responses) {
+      expect(res.status).toBe(204);
+      expect(await res.arrayBuffer()).toEqual(new ArrayBuffer(0));
+    }
+    await waitFor(() => counts.self + counts.ready === perPath * 2, 2000);
+    expect(counts.self).toBe(perPath);
+    expect(counts.ready).toBe(perPath);
+  });
+
+  it.skipIf(ctx.target === "web")(
+    "timestamps dispose after res finish for the two 204 paths under concurrency",
+    async () => {
+      const stamps: {
+        finish?: number;
+        dispose?: number;
+        calls: number;
+      }[] = [];
+      ctx.app.get("/nc/timed", (event) => {
+        const stamp = { calls: 0 } as (typeof stamps)[number];
+        stamps.push(stamp);
+        const nodeRes = event.runtime?.node?.res;
+        nodeRes?.once("finish", () => {
+          stamp.finish = performance.now();
+        });
+        onDispose(event, () => {
+          stamp.dispose = performance.now();
+          stamp.calls++;
+        });
+        return stamps.length % 2 === 0 ? new Response(null, { status: 204 }) : noContent();
+      });
+
+      const total = 60;
+      await Promise.all(Array.from({ length: total }, () => ctx.fetch("/nc/timed")));
+      await waitFor(
+        () =>
+          stamps.length === total && stamps.every((s) => s.calls === 1 && s.dispose !== undefined),
+      );
+      expect(stamps).toHaveLength(total);
+      for (const stamp of stamps) {
+        expect(stamp.calls).toBe(1);
+        expect(stamp.finish).toBeDefined();
+        // Same monotonic clock; allow only scheduler skew.
+        expect(stamp.dispose!).toBeGreaterThanOrEqual(stamp.finish! - 5);
+      }
+    },
+  );
 });

@@ -51,7 +51,8 @@
     "play:web": "pnpm test/fixture/web.ts",
     "release": "pnpm build && pnpm test && changelogen --release && pnpm publish --tag latest && git push --follow-tags",
     "test": "pnpm lint && pnpm typecheck && vitest --run --coverage",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "qa:egress": "bash scripts/qa-egress.sh"
   },
   "dependencies": {
     "rou3": "^1.0.0",

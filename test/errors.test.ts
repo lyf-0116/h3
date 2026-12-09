@@ -1,6 +1,6 @@
 import { vi } from "vitest";
 import { runInNewContext } from "node:vm";
-import { H3, HTTPError, type H3Event } from "../src/index.ts";
+import { H3, HTTPError, setCookie, type H3Event } from "../src/index.ts";
 import { describeMatrix } from "./_setup.ts";
 
 describeMatrix("errors", (t, { it, expect, describe }) => {
@@ -29,6 +29,10 @@ describeMatrix("errors", (t, { it, expect, describe }) => {
               event.res.headers.set("x-success", "success");
               event.res.errHeaders.set("x-error", "prepared");
               event.res.errHeaders.append("set-cookie", "prepared=1");
+              // A cookie written in the success bag before the throw is still
+              // request-scoped state and must reach the error response (the
+              // egress carries only `set-cookie` across the error boundary).
+              setCookie(event, "round-cookie", "round", { path: "/" });
               throw new HTTPError({
                 status: 422,
                 statusText: "Unprocessable",
@@ -45,7 +49,11 @@ describeMatrix("errors", (t, { it, expect, describe }) => {
             expect(res.headers.get("x-error")).toBe("prepared");
             expect(res.headers.get("x-error-own")).toBe("own");
             expect(res.headers.get("x-success")).toBeNull();
-            expect(res.headers.getSetCookie()).toEqual(["error=1", "prepared=1"]);
+            expect(res.headers.getSetCookie()).toEqual([
+              "error=1",
+              "prepared=1",
+              "round-cookie=round; Path=/",
+            ]);
             if (method === "HEAD") {
               expect(res.headers.get("content-length")).toBeNull();
               expect(await res.text()).toBe("");
@@ -62,6 +70,35 @@ describeMatrix("errors", (t, { it, expect, describe }) => {
         }
       }
     }
+  });
+
+  it("delivers the cookie written right before a throw with its own value", async () => {
+    t.app.get("/cookie-throw", (event) => {
+      setCookie(event, "qa-round", "round-value", { path: "/" });
+      throw new HTTPError({ status: 418, message: "qa boom" });
+    });
+
+    const res = await t.fetch("/cookie-throw");
+    expect(res.status).toBe(418);
+    expect(res.headers.getSetCookie()).toEqual(["qa-round=round-value; Path=/"]);
+    expect(await res.json()).toMatchObject({ status: 418, message: "qa boom" });
+  });
+
+  it("carries set-cookie across the error boundary but not cache/negotiation headers", async () => {
+    t.app.get("/error-boundary", (event) => {
+      setCookie(event, "qa-round", "c", { path: "/" });
+      event.res.headers.set("cache-control", "public, max-age=60");
+      event.res.headers.set("vary", "accept-encoding");
+      throw new HTTPError({ status: 418 });
+    });
+
+    const res = await t.fetch("/error-boundary");
+    expect(res.status).toBe(418);
+    expect(res.headers.getSetCookie()).toEqual(["qa-round=c; Path=/"]);
+    // The error-response header policy is unchanged: success-only caching and
+    // content-negotiation headers stay out unless explicitly staged as errHeaders.
+    expect(res.headers.get("cache-control")).toBeNull();
+    expect(res.headers.get("vary")).toBeNull();
   });
 
   it("throw HTTPError", async () => {

@@ -32,6 +32,11 @@ export function toResponse(
     return toResponse(response, event, config);
   }
 
+  // Canonicalize null-body egress before hooks/dispose see the response so a
+  // hand-built `new Response(null, { status: 204 })` and `noContent()`
+  // serialize the same status line, headers and empty body.
+  const finalResponse = normalizeEmptyEgress(response as Response, event.req.method);
+
   const { onResponse } = config;
   if (onResponse) {
     // onResponse is a terminal side-effect hook (returns void). A throw/rejection here must not
@@ -39,23 +44,21 @@ export function toResponse(
     // callbacks), then still return the already-built response. The hook is invoked inside `.then`
     // so a synchronous throw is caught too (not just a rejected promise).
     return Promise.resolve()
-      .then(() => onResponse(response as Response, event))
+      .then(() => onResponse(finalResponse, event))
       .catch((error) => {
         if (!config.silent) console.error(error);
       })
       .then(
         () =>
           ((event as any)[kEventDispose] as DisposeState | undefined)?.observe(
-            response as Response,
+            finalResponse,
             val,
-          ) ?? (response as Response),
+          ) ?? finalResponse,
       );
   }
   return (
-    ((event as any)[kEventDispose] as DisposeState | undefined)?.observe(
-      response as Response,
-      val,
-    ) ?? (response as Response)
+    ((event as any)[kEventDispose] as DisposeState | undefined)?.observe(finalResponse, val) ??
+    finalResponse
   );
 }
 
@@ -157,7 +160,21 @@ function prepareResponse(
       console.error(error);
     }
     const { onError } = config;
-    const errHeaders: Headers | undefined = (event as any)[kEventRes]?.[kEventResErrHeaders];
+    const preparedErrorBags = (event as any)[kEventRes] as
+      | { [kEventResHeaders]?: Headers; [kEventResErrHeaders]?: Headers }
+      | undefined;
+    const errHeaders: Headers | undefined = preparedErrorBags?.[kEventResErrHeaders];
+    // A cookie written earlier in this request must reach the client on the
+    // error response too. Only `set-cookie` crosses the success/error
+    // boundary; cache/content-negotiation headers stay in `errHeaders`.
+    let errorHeaders = errHeaders;
+    const roundCookies = preparedErrorBags?.[kEventResHeaders]?.getSetCookie();
+    if (roundCookies?.length) {
+      errorHeaders = new Headers(errHeaders ?? undefined);
+      for (const cookie of roundCookies) {
+        errorHeaders.append("set-cookie", cookie);
+      }
+    }
     if (onError && !nested) {
       return Promise.resolve()
         .then(() => onError(error, event))
@@ -170,7 +187,7 @@ function prepareResponse(
     // `errHeaders` a second time — harmless for single-valued headers (`set`), but
     // `set-cookie` is appended and would be duplicated.
     (event as any)[kEventRes] = undefined;
-    val = errorResponse(error, config.debug, errHeaders);
+    val = errorResponse(error, config.debug, errorHeaders);
   }
 
   // Only set if event.res.headers is accessed
@@ -355,6 +372,36 @@ function nullBody(method: string, status: number | undefined): boolean | 0 | und
     status === 100 || status === 101 || status === 102 ||
     status === 204 || status === 205 || status === 304
   );
+}
+
+// Standard reason phrases for null-body statuses; fills the empty phrase of a
+// hand-built `Response` so it matches `noContent()` on the wire.
+const kEmptyStatusPhrase: Record<number, string> = {
+  100: "Continue",
+  102: "Processing",
+  204: "No Content",
+  205: "Reset Content",
+  304: "Not Modified",
+};
+
+/**
+ * Normalize empty-body egress so a hand-built no-content `Response` and the
+ * ready-made `noContent()` serialize identical status line/headers/body.
+ * Ordinary responses and 101 upgrades (platform WebSocket state) pass through
+ * untouched.
+ */
+function normalizeEmptyEgress(response: Response, method: string): Response {
+  const status = sanitizeStatusCode(response.status);
+  if (status === 101 || !nullBody(method, status)) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  if (status === 204 || status < 200) {
+    // RFC 9110 forbids Content-Length on 1xx/204 and the body is null here.
+    headers.delete("content-length");
+  }
+  const statusText = sanitizeStatusMessage(response.statusText) || kEmptyStatusPhrase[status];
+  return new FastResponse(null, { status, statusText, headers }) as Response;
 }
 
 function errorResponse(error: HTTPError, debug?: boolean, errHeaders?: Headers): Response {

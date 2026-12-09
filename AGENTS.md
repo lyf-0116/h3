@@ -203,6 +203,24 @@ pnpm dev                                 # watch mode (all)
 pnpm test                                # full: lint + typecheck + coverage
 ```
 
+### Egress QA Acceptance
+
+`pnpm qa:egress` (wraps `scripts/qa-egress.sh`) bundles the runners against
+the working-tree `src` and runs the 200-concurrency egress acceptance:
+
+- `scripts/qa-egress.ts` — real Node HTTP wave proving (1) byte-for-byte
+  head/body parity between `new Response(null, { status: 204 })` and
+  `noContent()` (incl. HEAD), (2) the per-request `Set-Cookie` written before
+  a throw is delivered on the error response (session cookies included), and
+  (3) `onDispose` fires exactly once per request after `res` finish, with
+  millisecond timestamps.
+- `scripts/qa-perf.ts` — fresh-process P99 of 200-concurrent egress waves
+  vs the 9 ms baseline (1.15x target / 1.30x concession) and retained heap
+  per request vs the 3 KB budget (1.25x hard limit).
+
+The script exits non-zero when any correctness invariant or perf gate fails;
+its report is commonly tee'd to `artifacts/qa-egress-report.txt`.
+
 ### Bug Fix Workflow
 
 1. Write regression test that reproduces the bug

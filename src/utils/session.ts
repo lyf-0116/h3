@@ -270,7 +270,6 @@ export async function updateSession<T extends SessionData = SessionData>(
       expires: sessionExpires(session, config),
       ...config.cookie,
     });
-    stageSessionErrCookies(event as H3Event, sessionName);
   }
 
   return session;
@@ -380,7 +379,6 @@ export function clearSession(event: HTTPEvent, config: Partial<SessionConfig>): 
       ...DEFAULT_SESSION_COOKIE,
       ...config.cookie,
     });
-    stageSessionErrCookies(event as H3Event, sessionName);
   }
   return Promise.resolve();
 }
@@ -418,34 +416,6 @@ function shouldSlide(session: Session<any>, config: SessionConfig): boolean {
   // Sessions sealed before `idleTimeout` was configured have no `lastSeenAt`
   const lastSeenAt = session.lastSeenAt || session.createdAt || 0;
   return Date.now() - lastSeenAt > config.idleTimeout * 1000 * SLIDE_THRESHOLD;
-}
-
-/**
- * Mirror this session's `Set-Cookie` headers into `event.res.errHeaders`.
- *
- * Error responses only receive headers explicitly staged as `errHeaders`, so
- * without this a request that throws drops the session cookie entirely: a
- * session created during that request is lost, and under `idleTimeout` the idle
- * window fails to slide even though the user was active.
- *
- * Re-staged from scratch on every write so the latest state wins — in
- * particular, a `clearSession` after a reseal must not leave the stale reseal
- * cookie behind to resurrect the session on an error response.
- */
-function stageSessionErrCookies(event: H3Event, sessionName: string): void {
-  // Chunks are stored as `{name}.{n}` by `setChunkedCookie`
-  const isSessionCookie = (cookie: string) =>
-    cookie.startsWith(`${sessionName}=`) || cookie.startsWith(`${sessionName}.`);
-
-  const errHeaders = event.res.errHeaders;
-  const staged = [
-    ...errHeaders.getSetCookie().filter((cookie) => !isSessionCookie(cookie)),
-    ...event.res.headers.getSetCookie().filter((cookie) => isSessionCookie(cookie)),
-  ];
-  errHeaders.delete("set-cookie");
-  for (const cookie of staged) {
-    errHeaders.append("set-cookie", cookie);
-  }
 }
 
 /**
