@@ -1,4 +1,4 @@
-import type { H3Event } from "../event.ts";
+import { kRawRequestURL, type H3Event } from "../event.ts";
 
 import { HTTPError } from "../error.ts";
 import {
@@ -586,6 +586,7 @@ function createSubRequest(event: H3Event, path: string, init: RequestInit): Serv
   // parser strips first (`/\t/evil.com/x` parses as `//evil.com/x`), so an
   // internal target always stays on the app's own origin.
   const url = new URL(path.replace(LEADING_SEPARATOR_RUN_RE, "/"), event.url);
+  const normalizedPath = path.replace(LEADING_SEPARATOR_RUN_RE, "/");
   // A ReadableStream body requires `duplex: "half"` or the Request constructor
   // throws on Node. Default it when a body is present and no duplex is set (e.g.
   // the `fetchWithEvent` path, which never sets it).
@@ -593,6 +594,7 @@ function createSubRequest(event: H3Event, path: string, init: RequestInit): Serv
     init = { ...init, duplex: "half" } as RequestInit;
   }
   const req = new Request(url, init) as ServerRequest;
+  (req as { [kRawRequestURL]?: string })[kRawRequestURL] = `${event.url.origin}${normalizedPath}`;
   req.runtime = event.req.runtime;
   req.waitUntil = event.req.waitUntil;
   req.ip = event.req.ip;

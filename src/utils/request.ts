@@ -2,7 +2,7 @@ import { type ErrorDetails, HTTPError } from "../error.ts";
 import { decodePreservingSeparators, stripBase } from "./internal/path.ts";
 import { EmptyObject } from "./internal/obj.ts";
 import { parseQuery } from "./internal/query.ts";
-import { validateData } from "./internal/validate.ts";
+import { kValidatedQuery, validateData } from "./internal/validate.ts";
 import { getEventContext } from "./event.ts";
 
 import type { StandardSchemaV1, FailureResult, InferOutput } from "./internal/standard-schema.ts";
@@ -114,6 +114,10 @@ export function getQuery<
   Event extends H3Event | HTTPEvent = HTTPEvent,
   _T = Exclude<InferEventInput<"query", Event, T>, undefined>,
 >(event: Event): _T {
+  const validated = (event as { [kValidatedQuery]?: unknown })[kValidatedQuery];
+  if (validated !== undefined) {
+    return validated as _T;
+  }
   const url = (event as H3Event).url || new URL(event.req.url);
   return parseQuery(url.search.slice(1)) as _T;
 }

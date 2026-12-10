@@ -13,6 +13,14 @@ import type { H3Core } from "./h3.ts";
 
 const kEventNS = "h3.internal.event.";
 
+/**
+ * Absolute request URL bytes for a sub-request, carried across `Request`
+ * construction when the runtime does not expose a raw request target.
+ */
+export const kRawRequestURL: unique symbol = /* @__PURE__ */ Symbol.for(
+  `${kEventNS}rawURL`,
+);
+
 export const kEventRes: unique symbol = /* @__PURE__ */ Symbol.for(`${kEventNS}res`);
 
 export const kEventResHeaders: unique symbol = /* @__PURE__ */ Symbol.for(`${kEventNS}res.headers`);
@@ -119,7 +127,18 @@ export class H3Event<
         );
       }
     }
+    // `srvx`/WHATWG URL parsing percent-encodes characters such as literal
+    // quotes in the query. The raw request target is the authority for signing,
+    // forwarding and audit keys, so restore its query bytes when available.
+    const rawSearch = rawRequestSearch(req);
+    const needsRawSearch = rawSearch !== undefined && rawSearch !== url.search;
+    if (needsRawSearch) {
+      url = withRawSearch(url, rawSearch);
+    }
     this.url = url;
+    if (needsRawSearch) {
+      setRequestURL(req, url.href);
+    }
   }
 
   /**
@@ -191,6 +210,136 @@ export class H3Event<
    */
   get method(): string {
     return this.req.method;
+  }
+}
+
+/**
+ * The query component exactly as it arrived on the wire, when the runtime
+ * exposes the raw request target (Node.js does). Other runtimes only expose
+ * the parsed `Request.url`, which is already normalized.
+ */
+function rawRequestSearch(req: ServerRequest): string | undefined {
+  const embedded = (req as { [kRawRequestURL]?: unknown })[kRawRequestURL];
+  if (typeof embedded === "string") {
+    const queryIndex = embedded.indexOf("?");
+    if (queryIndex === -1) {
+      return "";
+    }
+    const hashIndex = embedded.indexOf("#", queryIndex);
+    return embedded.slice(queryIndex, hashIndex === -1 ? undefined : hashIndex);
+  }
+  const target = (req.runtime?.node?.req as { url?: string } | undefined)?.url;
+  if (typeof target !== "string") {
+    return;
+  }
+  const queryIndex = target.indexOf("?");
+  if (queryIndex === -1) {
+    return "";
+  }
+  const hashIndex = target.indexOf("#", queryIndex);
+  return target.slice(queryIndex, hashIndex === -1 ? undefined : hashIndex);
+}
+
+/**
+ * Expose `rawSearch` through the URL interface while keeping `pathname`,
+ * `searchParams` and the URL setters functional. Native URL parsing cannot
+ * retain bytes such as an unescaped quote in the query, so only the query
+ * accessors are overridden.
+ */
+function withRawSearch(url: URL, rawSearch: string): URL {
+  let search = rawSearch;
+  let params: URLSearchParams | undefined;
+  let paramsProxy: URLSearchParams | undefined;
+
+  const href = (): string => {
+    const parsed = url.href;
+    const queryIndex = parsed.indexOf("?");
+    const hashIndex = parsed.indexOf("#", queryIndex === -1 ? 0 : queryIndex);
+    const base = queryIndex === -1 ? parsed : parsed.slice(0, queryIndex);
+    const hash = hashIndex === -1 ? "" : parsed.slice(hashIndex);
+    return base + search + hash;
+  };
+
+  const resetParams = (): void => {
+    params = undefined;
+    paramsProxy = undefined;
+  };
+
+  const getParams = (): URLSearchParams => {
+    if (!params) {
+      params = new URLSearchParams(search);
+      const native = params;
+      paramsProxy = new Proxy(native, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target);
+          if (typeof value !== "function") {
+            return value;
+          }
+          return (...args: unknown[]) => {
+            const result = value.apply(target, args);
+            if (prop === "append" || prop === "delete" || prop === "set" || prop === "sort") {
+              const serialized = target.toString();
+              search = serialized ? `?${serialized}` : "";
+              resetParams();
+            }
+            return result;
+          };
+        },
+      });
+    }
+    return paramsProxy!;
+  };
+
+  return new Proxy(url, {
+    get(target, prop) {
+      if (prop === "search") {
+        return search;
+      }
+      if (prop === "href") {
+        return href();
+      }
+      if (prop === "searchParams") {
+        return getParams();
+      }
+      if (prop === "toString" || prop === "toJSON") {
+        return href;
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+    set(target, prop, value) {
+      if (prop === "search") {
+        search = value == null ? "" : String(value);
+        resetParams();
+        return true;
+      }
+      if (prop === "href") {
+        const next = String(value);
+        const queryIndex = next.indexOf("?");
+        const hashIndex = next.indexOf("#", queryIndex === -1 ? 0 : queryIndex);
+        search =
+          queryIndex === -1 ? "" : next.slice(queryIndex, hashIndex === -1 ? undefined : hashIndex);
+        target.href = next;
+        resetParams();
+        return true;
+      }
+      return Reflect.set(target, prop, value, target);
+    },
+  }) as URL;
+}
+
+/** Keep `event.req.url` on the same wire string as `event.url.href`. */
+function setRequestURL(req: ServerRequest, url: string): void {
+  try {
+    Object.defineProperty(req, "url", {
+      configurable: true,
+      enumerable: true,
+      value: url,
+      writable: true,
+    });
+  } catch {
+    // Immutable request objects keep their parsed URL; `event.url` still
+    // carries the raw query.
   }
 }
 

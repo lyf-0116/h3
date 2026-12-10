@@ -94,7 +94,7 @@ export function defineValidatedHandler<
     ...def,
     handler: async function _validatedHandler(event) {
       (event as any) /* readonly */.req = await validatedRequest(event.req, def.validate!);
-      (event as any) /* readonly */.url = await validatedURL(event.url, def.validate!);
+      await validatedURL(event.url, def.validate!, event);
       return def.handler(event as any);
     },
   }) as any;

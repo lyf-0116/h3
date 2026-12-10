@@ -2,7 +2,7 @@ import { type ErrorDetails, HTTPError } from "../../error.ts";
 
 import type { ServerRequest } from "srvx";
 import type { StandardSchemaV1, FailureResult, InferOutput, Issue } from "./standard-schema.ts";
-import { EmptyObject } from "./obj.ts";
+import { parseQuery } from "./query.ts";
 
 export type ValidateResult<T> = T | true | false | void;
 
@@ -17,6 +17,15 @@ export type OnValidateError<Source extends string = string> = (
 ) => ErrorDetails;
 
 const VALIDATION_FAILED = "Validation failed";
+
+/**
+ * Private slot holding the query produced by `defineValidatedHandler`'s query
+ * schema. The raw request URL — and therefore signatures, forwarding, cache
+ * keys and audit logs — must keep the bytes that arrived on the wire.
+ */
+export const kValidatedQuery: unique symbol = /* @__PURE__ */ Symbol.for(
+  "h3.internal.event.validatedQuery",
+);
 
 /**
  * Validates the given data using the provided validation function.
@@ -156,24 +165,13 @@ export async function validatedURL(
     query?: StandardSchemaV1;
     onError?: OnValidateError;
   },
+  event?: object,
 ): Promise<URL> {
   if (!validate.query) {
     return url;
   }
 
-  // `Object.fromEntries(url.searchParams)` keeps only the last value for repeated keys.
-  // Collect them as arrays (same shape as `getQuery`) to feed validators the full query.
-  const query: Record<string, string | string[]> = new EmptyObject();
-  for (const [key, value] of url.searchParams) {
-    const prev = query[key];
-    if (prev === undefined) {
-      query[key] = value;
-    } else if (Array.isArray(prev)) {
-      prev.push(value);
-    } else {
-      query[key] = [prev, value];
-    }
-  }
+  const query = parseQuery(url.search.slice(1));
 
   const validatedQuery = await validateSource(
     "query",
@@ -182,15 +180,8 @@ export async function validatedURL(
     validate.onError,
   );
 
-  for (const [key, value] of Object.entries(validatedQuery)) {
-    if (Array.isArray(value)) {
-      url.searchParams.delete(key);
-      for (const item of value) {
-        url.searchParams.append(key, String(item));
-      }
-    } else {
-      url.searchParams.set(key, String(value));
-    }
+  if (event) {
+    (event as { [kValidatedQuery]?: unknown })[kValidatedQuery] = validatedQuery;
   }
 
   return url;
